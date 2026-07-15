@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+# ftsl — translate via Grok Build headless (see PLAN.md)
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+ftsl — auto-translate text with Grok Build headless
+
+Usage:
+  ftsl <text...>
+  ftsl -h | --help
+
+Routes:
+  Japanese → English
+  English  → Japanese
+  Korean   → Japanese
+  other    → error
+
+Success: translation only on stdout.
+Requires: grok on PATH and an active grok login (grok login).
+
+Model: grok-composer-2.5-fast by default (override with FTSL_MODEL).
+EOF
+}
+
+if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+  usage
+  exit 0
+fi
+
+if [[ "$#" -lt 1 ]]; then
+  usage >&2
+  exit 2
+fi
+
+if ! command -v grok >/dev/null 2>&1; then
+  echo "ftsl: grok not found on PATH. Install Grok Build CLI and run: grok login" >&2
+  exit 127
+fi
+
+# Join all args with single spaces (args-only input).
+text="$*"
+
+prompt_file="$(mktemp "${TMPDIR:-/tmp}/ftsl.prompt.XXXXXX")"
+cleanup() { rm -f "$prompt_file"; }
+trap cleanup EXIT
+
+# Build prompt as data (safe for any user text; no shell eval of content).
+{
+  cat <<'RULES'
+You are a pure translation engine. Follow these rules exactly.
+
+Language routes (detect the language of the user text, then translate):
+- If Japanese → translate to English
+- If English → translate to Japanese
+- If Korean → translate to Japanese
+- If any other language, mixed unusable input, or empty meaning → respond with exactly one line starting with ERROR: (example: ERROR: unsupported language)
+
+Yomigana (when Japanese has kanji):
+- If Japanese → English and the SOURCE contains kanji:
+  output: <English translation> (<full hiragana reading of the source>)
+  Example: He is a doctor (かれはいしゃです)
+- If English → Japanese or Korean → Japanese and the TRANSLATION contains kanji:
+  output: <Japanese translation> (<full hiragana reading of that Japanese>)
+  Example: 彼は医者です (かれはいしゃです)
+- Reading = entire Japanese phrase in continuous hiragana (kanji→hiragana; existing hiragana unchanged; katakana→hiragana). Not inline 漢字(かんじ).
+- Halfwidth parentheses; one space before "(".
+- If the Japanese has no kanji: translation only, no parentheses.
+- Parenthetical is only the reading — no romaji, glosses, or labels.
+
+Output rules:
+- On success: output ONLY the translation (plus optional yomigana parentheses as above). No quotes, labels, markdown, or explanation. Single line.
+- On failure: output ONLY one line starting with ERROR:
+- Do not use tools. Do not ask questions. Do not refuse with prose outside ERROR:
+
+User text to process:
+RULES
+  printf '%s\n' "$text"
+} >"$prompt_file"
+
+# Strict one-shot headless: no tool loop, plain text out.
+# Tool denylist keeps the agent from wandering; max-turns 1 ends after one model round.
+disallowed=(
+  run_terminal_cmd
+  search_replace
+  web_search
+  web_fetch
+  todo_write
+  task
+  read_file
+  list_dir
+  grep
+  Agent
+)
+
+disallowed_csv="$(IFS=','; echo "${disallowed[*]}")"
+
+# Cheap default for short translation; override with FTSL_MODEL if needed.
+model="${FTSL_MODEL:-grok-composer-2.5-fast}"
+
+# Reasoning effort: prefer none, then fall through if the CLI rejects it.
+set +e
+output="$(
+  grok --prompt-file "$prompt_file" \
+    -m "$model" \
+    --max-turns 1 \
+    --output-format plain \
+    --disallowed-tools "$disallowed_csv" \
+    --reasoning-effort none \
+    --permission-mode bypassPermissions \
+    2>"${prompt_file}.err"
+)"
+status=$?
+set -e
+
+# Retry without --reasoning-effort none if the flag/value is unsupported.
+if [[ "$status" -ne 0 ]] && grep -qiE 'reasoning.effort|unknown|invalid|effort' "${prompt_file}.err" 2>/dev/null; then
+  set +e
+  output="$(
+    grok --prompt-file "$prompt_file" \
+      -m "$model" \
+      --max-turns 1 \
+      --output-format plain \
+      --disallowed-tools "$disallowed_csv" \
+      --permission-mode bypassPermissions \
+      2>"${prompt_file}.err"
+  )"
+  status=$?
+  set -e
+fi
+
+if [[ "$status" -ne 0 ]]; then
+  if [[ -s "${prompt_file}.err" ]]; then
+    cat "${prompt_file}.err" >&2
+  else
+    echo "ftsl: grok exited with status $status" >&2
+  fi
+  rm -f "${prompt_file}.err"
+  exit "$status"
+fi
+rm -f "${prompt_file}.err"
+
+# Trim a single trailing newline for the ERROR: prefix check; keep content otherwise.
+# shellcheck disable=SC2001
+trimmed="$(printf '%s' "$output" | sed 's/[[:space:]]*$//')"
+
+if [[ -z "$trimmed" ]]; then
+  echo "ftsl: empty response from grok" >&2
+  exit 1
+fi
+
+if [[ "$trimmed" == ERROR:* ]]; then
+  printf '%s\n' "$trimmed" >&2
+  exit 1
+fi
+
+printf '%s\n' "$trimmed"

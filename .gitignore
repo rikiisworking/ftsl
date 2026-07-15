@@ -1,0 +1,14 @@
+# Editor / OS
+*~
+*.swp
+.DS_Store
+.idea/
+.vscode/
+
+# Local env / secrets (none used by ftsl, but safe defaults)
+.env
+.env.*
+
+# Temp files from ftsl / shell
+*.tmp
+*.err
